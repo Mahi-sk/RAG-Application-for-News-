@@ -1,0 +1,10 @@
+feedparser
+googlenewsdecoder
+trafilatura
+sentence-transformers
+chromadb
+langchain
+langchain-google-genai
+python-dotenv
+fastapi
+uvicorn
