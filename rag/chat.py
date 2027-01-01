@@ -1,106 +1,177 @@
 ﻿"""
-Step 6: conversational chat over the same indexed articles.
-Reuses the retriever and LLM from Step 5, adds conversation memory
-so follow-up questions make sense in context.
+Step 6: Grounded conversational Q&A over indexed News + Reddit sources.
 
-Run directly for an interactive chat session:
-    python -m rag.chat "India farm bill protests 2020"
+Features:
+- Input security guardrails (prompt injection & length checks)
+- Conversation-aware query rewriting for accurate follow-up retrieval
+- Strict System Prompt + XML-isolated untrusted context
+- Structured citations returned alongside every answer
 """
 
-import os
 import sys
-from dotenv import load_dotenv
-from langchain_google_genai import ChatGoogleGenerativeAI
-from rag.vector_store import get_collection, get_embedding_model
-
-load_dotenv()
-
-MODEL_NAME = "gemini-3.6-flash"
-CHUNKS_PER_ANSWER = 8
+from config.settings import settings
+from prompts.system_prompts import CHAT_QA_SYSTEM_PROMPT
+from rag.llm_client import LLMConfigurationError, invoke_with_system
+from rag.vector_store import retrieve_balanced
+from security.guardrails import sanitize_untrusted_text, validate_user_input
 
 
-def get_llm():
-    return ChatGoogleGenerativeAI(model=MODEL_NAME, google_api_key=os.getenv("GOOGLE_API_KEY"), timeout=60)
+def _contextualize_retrieval_query(question: str, original_query: str, history: list[dict]) -> str:
+    """
+    Combine the active news topic and recent user question so short follow-ups
+    (e.g. 'what was the government stand on it?') retrieve the right passages.
+    """
+    recent_user_turns = []
+    for turn in history[-2:]:
+        if turn.get("role") == "user" and turn.get("content"):
+            recent_user_turns.append(turn["content"])
+        elif turn.get("question"):
+            recent_user_turns.append(turn["question"])
+
+    if recent_user_turns:
+        return f"{original_query} | {' '.join(recent_user_turns[-1:])} | {question}"
+    return f"{original_query} | {question}"
 
 
-def _extract_text(response) -> str:
-    if isinstance(response.content, str):
-        return response.content
-    parts = []
-    for block in response.content:
-        if isinstance(block, dict) and block.get("type") == "text":
-            parts.append(block["text"])
-    return "\n".join(parts)
-
-
-def retrieve_for_question(question: str, original_query: str, top_k: int = CHUNKS_PER_ANSWER) -> list[dict]:
-    model = get_embedding_model()
-    collection = get_collection()
-    query_embedding = model.encode([question]).tolist()
-
-    results = collection.query(
-        query_embeddings=query_embedding,
-        n_results=top_k,
-        where={"query": original_query},
+def retrieve_for_question(
+    question: str,
+    original_query: str,
+    history: list[dict] | None = None,
+    top_k: int | None = None,
+) -> list[dict]:
+    search_query = _contextualize_retrieval_query(question, original_query, history or [])
+    max_total = top_k or settings.chunks_per_answer
+    return retrieve_balanced(
+        query_text=search_query,
+        original_query=original_query,
+        max_chunks_per_outlet=2,
+        total_candidates=40,
+        max_total=max_total,
     )
 
-    hits = []
-    for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
-        hits.append({"text": doc, "metadata": meta})
-    return hits
 
-
-def build_chat_prompt(question: str, chunks: list[dict], history: list[dict]) -> str:
+def build_chat_prompt(question: str, original_query: str, chunks: list[dict]) -> str:
     sources_block = ""
     for i, c in enumerate(chunks, 1):
         m = c["metadata"]
-        sources_block += f"\n[Source {i} - {m['outlet']} ({m['govt_stance']}/{m['editorial_lean']})]\n{c['text']}\n"
+        platform = m.get("platform", "news")
+        safe_excerpt = sanitize_untrusted_text(c["text"], max_chars=1200)
+        sources_block += (
+            f"\n[Source {i} | Platform: {platform} | Outlet: {m.get('outlet', 'Unknown')} "
+            f"| Reference Label: {m.get('govt_stance', 'unknown')}/{m.get('editorial_lean', 'unknown')} "
+            f"| Title: {m.get('title', '')}]\n"
+            f"{safe_excerpt}\n"
+        )
 
-    history_block = ""
-    for turn in history[-4:]:  # last 4 turns is enough context, keeps prompt smaller
-        history_block += f"\nUser: {turn['question']}\nAssistant: {turn['answer']}\n"
+    return f"""Active News Topic: "{original_query}"
 
-    return f"""You are answering a student's question using ONLY the source excerpts below.
-Always mention which outlet(s) your answer is based on. If the excerpts don't
-contain the answer, say so honestly rather than guessing.
-
-Previous conversation:
-{history_block if history_block else "(none yet)"}
-
-Relevant source excerpts for this question:
+<retrieved_sources>
 {sources_block}
+</retrieved_sources>
 
-Student's question: {question}
+<user_question>
+{question}
+</user_question>
 
-Answer clearly and concisely, citing outlet names inline (e.g. "According to BBC, ...")."""
+Answer neutrally and concisely using ONLY the retrieved sources above, citing outlet or Reddit community names inline."""
+
+
+def _extract_citations(chunks: list[dict]) -> list[dict]:
+    seen_urls: set[str] = set()
+    citations: list[dict] = []
+    for c in chunks:
+        m = c["metadata"]
+        url = m.get("url") or ""
+        outlet = m.get("outlet") or "Unknown"
+        dedup_key = f"{outlet}::{url}"
+        if dedup_key in seen_urls:
+            continue
+        seen_urls.add(dedup_key)
+        citations.append({
+            "outlet": outlet,
+            "platform": m.get("platform", "news"),
+            "govt_stance": m.get("govt_stance", "unknown"),
+            "editorial_lean": m.get("editorial_lean", "unknown"),
+            "title": m.get("title", ""),
+            "url": url,
+            "snippet": (c.get("text") or "")[:220],
+        })
+    return citations
+
+
+def chat_with_citations(question: str, original_query: str, history: list[dict] | None = None) -> dict:
+    """
+    Execute one secure, grounded conversational turn and return:
+    {"answer": str, "citations": list[dict], "blocked": bool}
+    """
+    guard = validate_user_input(
+        question,
+        max_length=settings.max_chat_message_length,
+        field_name="question",
+    )
+    if not guard.allowed:
+        return {
+            "answer": guard.reason or "Your question could not be processed.",
+            "citations": [],
+            "blocked": True,
+            "risk_flags": guard.risk_flags,
+        }
+
+    safe_question = guard.sanitized_text
+    history_slice = (history or [])[-settings.max_history_turns :]
+    chunks = retrieve_for_question(safe_question, original_query, history=history_slice)
+
+    if not chunks:
+        return {
+            "answer": (
+                "I don't have any indexed articles or Reddit discussions for this topic yet. "
+                "Try searching the topic first."
+            ),
+            "citations": [],
+            "blocked": False,
+        }
+
+    user_prompt = build_chat_prompt(safe_question, original_query, chunks)
+    try:
+        answer = invoke_with_system(
+            CHAT_QA_SYSTEM_PROMPT,
+            user_prompt,
+            history=history_slice,
+            timeout=60,
+            temperature=0.2,
+        )
+    except LLMConfigurationError as exc:
+        return {"answer": str(exc), "citations": [], "blocked": False}
+    except Exception as exc:
+        return {
+            "answer": f"I encountered an error generating a response: {exc}",
+            "citations": [],
+            "blocked": False,
+        }
+
+    return {
+        "answer": answer,
+        "citations": _extract_citations(chunks),
+        "blocked": False,
+    }
 
 
 def chat_once(question: str, original_query: str, history: list[dict]) -> str:
-    chunks = retrieve_for_question(question, original_query)
-    if not chunks:
-        return "I don't have any indexed articles for this topic yet — try running the pipeline first."
-
-    prompt = build_chat_prompt(question, chunks, history)
-    llm = get_llm()
-    response = llm.invoke(prompt)
-    return _extract_text(response).strip()
+    """Backwards-compatible helper returning only the assistant answer string."""
+    return chat_with_citations(question, original_query, history)["answer"]
 
 
 if __name__ == "__main__":
-    original_query = " ".join(sys.argv[1:]) or "India news"
-    print(f"Chatting about: '{original_query}'")
-    print("Type your questions. Type 'exit' to quit.\n")
-
-    history = []
+    topic = " ".join(sys.argv[1:]) or "India news"
+    print(f"Chatting about: '{topic}' (type 'exit' to quit)\n")
+    turns: list[dict] = []
     while True:
-        question = input("You: ").strip()
-        if question.lower() in ("exit", "quit"):
+        q = input("You: ").strip()
+        if q.lower() in ("exit", "quit"):
             break
-        if not question:
+        if not q:
             continue
-
-        print("Thinking...")
-        answer = chat_once(question, original_query, history)
-        print(f"\nAssistant: {answer}\n")
-
-        history.append({"question": question, "answer": answer})
+        res = chat_with_citations(q, topic, turns)
+        print(f"\nAssistant: {res['answer']}\n")
+        if not res["blocked"]:
+            turns.append({"question": q, "answer": res["answer"]})

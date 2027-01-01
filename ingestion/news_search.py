@@ -1,65 +1,78 @@
 """
-Query-based news search — this is what handles a USER'S SEARCH, including
-past events, unlike rss_fetcher.py which only ever sees each outlet's
-current ~15-50 latest items.
-
-Uses Google News' public search RSS endpoint (free, no key). This searches
-across many outlets at once and can surface older articles, not just
-what's live right now.
-
-Run directly for a quick sanity check:
-    python -m ingestion.news_search "farm bill protests"
+Query-based news search via Google News RSS + URL resolution.
 """
 
 import sys
 import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import feedparser
-from googlenewsdecoder import new_decoderv1
-from config.outlets import OUTLETS
+from config.outlets import match_outlet_bias
 
-# How long to wait for a single URL decode before giving up on it and
-# falling back to the raw Google link. Without this, one slow/stuck
-# request can hold up the entire batch even though the others finished.
-DECODE_TIMEOUT_SECONDS = 4
+try:
+    from googlenewsdecoder import gnewsdecoder as _gnewsdecoder
+except ImportError:
+    _gnewsdecoder = None
+
+try:
+    from googlenewsdecoder import new_decoderv1 as _legacy_decoder
+except ImportError:
+    _legacy_decoder = None
+
+DECODE_TIMEOUT_SECONDS = 6.0
 
 
 def _match_bias(source_name: str) -> dict:
-    """
-    Try to match a Google News source name (e.g. 'The Hindu') to our
-    OUTLETS bias registry. Falls back to 'unknown' if we don't have
-    that outlet tagged — better to be honest about missing data than
-    guess a label.
-    """
-    for outlet_name, meta in OUTLETS.items():
-        if outlet_name.lower() in source_name.lower() or source_name.lower() in outlet_name.lower():
-            return {
-                "govt_stance": meta["govt_stance"],
-                "editorial_lean": meta["editorial_lean"],
-            }
-    return {"govt_stance": "unknown", "editorial_lean": "unknown"}
+    return match_outlet_bias(source_name, platform="news")
 
 
 def _resolve_real_url(google_news_link: str) -> str:
-    """
-    Google News RSS links are redirect-encoded, not the real article URL.
-    Decode them to get the actual publisher URL (needed for Step 2 scraping).
-    Falls back to the original link if decoding fails for any reason.
-    """
+    """Resolve a single Google News redirect URL to the publisher URL."""
     try:
-        result = new_decoderv1(google_news_link)
-        if result.get("status"):
-            return result["decoded_url"]
-    except Exception as e:
-        print(f"[WARN] Could not decode URL: {e}")
+        if _gnewsdecoder is not None:
+            result = _gnewsdecoder(google_news_link, timeout=DECODE_TIMEOUT_SECONDS)
+            if isinstance(result, dict) and (result.get("success") or result.get("status")):
+                return result.get("decoded_url") or google_news_link
+        elif _legacy_decoder is not None:
+            result = _legacy_decoder(google_news_link)
+            if isinstance(result, dict) and result.get("status"):
+                return result.get("decoded_url") or google_news_link
+    except Exception:
+        pass
     return google_news_link
 
 
-def search_news(query: str, region: str = "IN", language: str = "en", max_results: int = 30, resolve_urls: bool = True) -> list[dict]:
+def _resolve_urls_batch(raw_entries: list[dict]) -> None:
+    """Resolve all Google News URLs cleanly (batch when supported, else individual)."""
+    if not raw_entries:
+        return
+    links = [e["google_news_link"] for e in raw_entries]
+    if _gnewsdecoder is not None:
+        try:
+            decoded_list = _gnewsdecoder(links, timeout=DECODE_TIMEOUT_SECONDS)
+            if isinstance(decoded_list, list) and len(decoded_list) == len(raw_entries):
+                for entry, res in zip(raw_entries, decoded_list):
+                    if isinstance(res, dict) and (res.get("success") or res.get("status")) and res.get("decoded_url"):
+                        entry["link"] = res["decoded_url"]
+                    else:
+                        entry["link"] = entry["google_news_link"]
+                return
+        except Exception:
+            pass
+
+    for entry in raw_entries:
+        entry["link"] = _resolve_real_url(entry["google_news_link"])
+
+
+def search_news(
+    query: str,
+    region: str = "IN",
+    language: str = "en",
+    max_results: int = 30,
+    resolve_urls: bool = True,
+) -> list[dict]:
     """
     Search for news articles matching `query` across many outlets,
-    including older/past coverage — not just what's currently live.
+    including older/past coverage.
     """
     encoded_query = urllib.parse.quote(query)
     url = (
@@ -68,19 +81,20 @@ def search_news(query: str, region: str = "IN", language: str = "en", max_result
     )
 
     parsed = feedparser.parse(url)
-
-    if parsed.bozo:
+    if getattr(parsed, "bozo", False) and not getattr(parsed, "entries", None):
         print(f"[WARN] Search feed failed to parse: {parsed.bozo_exception}")
         return []
 
-    # Build entries first (fast, local), then resolve all URLs concurrently
-    # (slow, network-bound) instead of one-by-one — this is what was making
-    # the search feel slow before.
     raw_entries = []
     for entry in parsed.entries[:max_results]:
-        source_name = entry.get("source", {}).get("title", "Unknown") if hasattr(entry, "source") else "Unknown"
+        source_name = (
+            entry.get("source", {}).get("title", "Unknown")
+            if hasattr(entry, "source")
+            else "Unknown"
+        )
         bias = _match_bias(source_name)
         raw_entries.append({
+            "platform": "news",
             "outlet": source_name,
             "govt_stance": bias["govt_stance"],
             "editorial_lean": bias["editorial_lean"],
@@ -90,26 +104,11 @@ def search_news(query: str, region: str = "IN", language: str = "en", max_result
             "published": entry.get("published", ""),
         })
 
-    if resolve_urls:
-        # Submit all decode jobs at once, then collect results as they finish
-        # (not in submission order) — and give up individually on any that
-        # take too long, rather than letting one straggler block the batch.
-        with ThreadPoolExecutor(max_workers=30) as executor:
-            future_to_entry = {
-                executor.submit(_resolve_real_url, e["google_news_link"]): e
-                for e in raw_entries
-            }
-            for future in as_completed(future_to_entry, timeout=DECODE_TIMEOUT_SECONDS * 3):
-                entry = future_to_entry[future]
-                try:
-                    entry["link"] = future.result(timeout=DECODE_TIMEOUT_SECONDS)
-                except Exception:
-                    # Timed out or failed — fall back to the original link
-                    # rather than losing the article entirely.
-                    entry["link"] = entry["google_news_link"]
+    if resolve_urls and raw_entries:
+        _resolve_urls_batch(raw_entries)
     else:
-        for e in raw_entries:
-            e["link"] = e["google_news_link"]
+        for entry in raw_entries:
+            entry["link"] = entry["google_news_link"]
 
     return raw_entries
 
@@ -117,14 +116,6 @@ def search_news(query: str, region: str = "IN", language: str = "en", max_result
 if __name__ == "__main__":
     query = " ".join(sys.argv[1:]) or "India news"
     print(f"Searching for: '{query}'\n")
-
     start = time.time()
     results = search_news(query)
-    elapsed = time.time() - start
-    print(f"Found {len(results)} articles in {elapsed:.1f}s.\n")
-
-    for r in results[:15]:
-        bias_tag = f"{r['govt_stance']}/{r['editorial_lean']}"
-        print(f"[{r['outlet']}] ({bias_tag}) {r['title']}")
-        print(f"   published: {r['published']}")
-        print(f"   -> {r['link']}\n")
+    print(f"Found {len(results)} articles in {time.time() - start:.1f}s.\n")

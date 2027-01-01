@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>News Lens — Unbiased Multi-Platform News Chatbot</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-badge" aria-hidden="true">NL</div>
+          <div>
+            <h1>News Lens</h1>
+            <p class="brand-sub">Unbiased News &amp; Reddit RAG</p>
+          </div>
+        </div>
+        <button id="newTopicBtn" class="btn-primary full-width" type="button">
+          + New News Topic
+        </button>
+      </div>
+
+      <div class="sidebar-section-title">Recent Investigations</div>
+      <nav id="topicList" class="topic-list" aria-label="Saved news topics">
+        <div class="empty-hint">No topics yet. Search your first news story!</div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-pill" id="healthStatus">
+          <span class="dot"></span>
+          <span id="healthText">Checking server...</span>
+        </div>
+        <div class="security-note">
+          Protected by prompt-injection guardrails, SSRF filtering &amp; rate limits.
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Chat Workspace -->
+    <main class="main-area">
+      <header class="topbar">
+        <button id="mobileMenuBtn" class="btn-icon mobile-only" type="button" aria-label="Toggle sidebar">
+          ☰
+        </button>
+        <div class="topbar-title-wrap">
+          <h2 id="activeTopicTitle">Explore Any News Story Without Bias</h2>
+          <p id="activeTopicMeta" class="topbar-meta">
+            Fetches coverage across diverse news outlets &amp; Reddit, audits framing bias, and answers your counter-questions.
+          </p>
+        </div>
+        <div class="topbar-actions" id="topicActions" hidden>
+          <button id="compareBtn" class="btn-secondary" type="button">Compare Sides</button>
+          <button id="refreshBtn" class="btn-secondary" type="button">Refresh Sources</button>
+        </div>
+      </header>
+
+      <div id="apiKeyBanner" class="warning-banner" hidden>
+        <strong>Setup needed:</strong> No valid <code>GOOGLE_API_KEY</code> detected in <code>.env</code>.
+        You can still browse the UI, and adding your Gemini key to <code>.env</code> enables AI synthesis &amp; Q&amp;A.
+      </div>
+
+      <!-- Scrollable Conversation / Briefing Canvas -->
+      <section class="chat-canvas" id="chatCanvas">
+        <!-- Welcome State -->
+        <div id="welcomeView" class="welcome-view">
+          <div class="welcome-card">
+            <span class="welcome-tag">Multi-Platform Neutral News Assistant</span>
+            <h3>Tell me whatever you heard or remember about a news story</h3>
+            <p class="welcome-desc">
+              You don't need exact headlines. Describe what you know in plain words—I'll gather articles from multiple news platforms and <strong>Reddit</strong>, analyze framing differences, write an unbiased brief (neither in support nor against), and stay ready for your follow-up questions.
+            </p>
+
+            <div class="how-grid">
+              <div class="how-step">
+                <div class="how-num">1</div>
+                <div>
+                  <strong>Fetch News + Reddit</strong>
+                  <p>Searches Google News, direct RSS feeds, and Reddit threads concurrently.</p>
+                </div>
+              </div>
+              <div class="how-step">
+                <div class="how-num">2</div>
+                <div>
+                  <strong>Audit Platform Bias</strong>
+                  <p>Checks what each outlet emphasizes, omits, or phrases with loaded words.</p>
+                </div>
+              </div>
+              <div class="how-step">
+                <div class="how-num">3</div>
+                <div>
+                  <strong>Question Any Angle</strong>
+                  <p>Ask counter-questions like <em>"What was the government's stand?"</em> with citations.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="starter-section">
+              <span class="starter-label">Try an example topic:</span>
+              <div class="starter-chips" id="starterChips">
+                <button class="chip-btn" type="button" data-prompt="I heard about farmers protesting in India against three farm laws in 2020">
+                  2020 India farm laws protests
+                </button>
+                <button class="chip-btn" type="button" data-prompt="Recent RBI repo rate decision and inflation outlook in India">
+                  RBI repo rate &amp; inflation news
+                </button>
+                <button class="chip-btn" type="button" data-prompt="What is happening with global AI regulation and safety summits">
+                  Global AI regulation &amp; safety
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Active Topic Content (Unbiased Brief + Chat Thread) -->
+        <div id="topicStream" class="topic-stream" hidden>
+          <div id="briefContainer"></div>
+          <div id="compareContainer"></div>
+          <div id="messagesContainer" class="messages-container"></div>
+        </div>
+
+        <!-- Live Progress Indicator -->
+        <div id="loadingCard" class="loading-card" hidden>
+          <div class="spinner" aria-hidden="true"></div>
+          <div>
+            <div id="loadingTitle" class="loading-title">Investigating news across platforms...</div>
+            <div id="loadingSub" class="loading-sub">Understanding query → Fetching News &amp; Reddit → Checking bias → Writing neutral brief</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom Chat Composer -->
+      <footer class="composer-wrap">
+        <div id="suggestedQuestions" class="suggested-questions" hidden></div>
+
+        <form id="chatForm" class="composer-form">
+          <div class="composer-controls" id="investigateOptions">
+            <label class="toggle-label">
+              <input type="checkbox" id="includeRedditCheckbox" checked />
+              <span>Include Reddit discussions</span>
+            </label>
+          </div>
+          <div class="composer-row">
+            <textarea
+              id="userInput"
+              rows="1"
+              maxlength="1500"
+              placeholder="Tell me what news you want to explore (even just vague details)..."
+              required
+            ></textarea>
+            <button id="sendBtn" class="btn-send" type="submit">
+              Send
+            </button>
+          </div>
+          <div class="composer-hint" id="composerHint">
+            Start a new investigation above, or pick a saved topic from the sidebar.
+          </div>
+        </form>
+      </footer>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

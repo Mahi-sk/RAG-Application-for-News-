@@ -1,8 +1,10 @@
+.venv/
 venv/
 news/
 .env
 __pycache__/
 *.pyc
+.pytest_cache/
 .DS_Store
 news_lens.db
 chroma_db/

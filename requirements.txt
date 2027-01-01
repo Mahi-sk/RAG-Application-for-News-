@@ -4,7 +4,10 @@ trafilatura
 sentence-transformers
 chromadb
 langchain
+langchain-core
 langchain-google-genai
 python-dotenv
 fastapi
 uvicorn
+httpx
+pytest
